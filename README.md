@@ -1,4 +1,4 @@
-# Cíyán (词言) v0.9.29
+# Cíyán (词言) v0.9.30
 
 ## Shared PWA-Core (roadmap 7C, v0.9.18)
 

@@ -596,74 +596,31 @@ test('listening hint reveals English, caps grades and keeps grammar mastery inde
  assert.equal(saved.skillHistory[0].grade,3);assert.equal(saved.grammarHistory.length,0);
 });
 
-test('speech drafts, PIN sessions and backup exports use the same saved key',async()=>{
+test('shared vault supplies Azure key; speech tuning stays local and reload keeps the session',async()=>{
  const mock=mockBrowser(),nodes=mock.browseNodes;
  const {loadState,makeBackup}=await import('../storage.js');
- const {unlockSpeech}=await import('../speech-vault.js');
- const dialogs=[];
- const ordinaryElement=document.createElement;
- document.querySelectorAll=()=>[];
- document.createElement=name=>{
-  if(name!=='dialog')return ordinaryElement(name);
-  const form={elements:{dismiss:{},resetSecrets:{}}},alert={};
-  const dialog={form,alert,setAttribute(){},querySelector:q=>q==='form'?form:alert,
-   showModal(){dialogs.push(this);},close(){dialogs.pop();},remove(){}};
-  return dialog;
- };
+ const {sealVault,openVault}=await import('../shared/google-drive/src/secret-vault.js');
+ let vault=await sealVault('1234',{'azure.speech.key':'test-key','azure.speech.region':'westus'});
+ sessionStorage.setItem('pwa.global-secrets.session.v1',JSON.stringify({session:'test-session',pin:'1234'}));
+ const realFetch=globalThis.fetch;globalThis.fetch=async(url,options)=>url==='/_profiles/v1/secrets'?new Response(JSON.stringify({session:'test-session',vault}),{status:200}):realFetch(url,options);
  const click=(action,extra={})=>mock.listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action,...extra}}:null}});
- const waitForDialog=async()=>{for(let n=0;n<100&&!dialogs.length;n++)await delay();assert.ok(dialogs.length);return dialogs.at(-1);};
- const submit=async values=>{
-  const dialog=await waitForDialog(),RealFormData=globalThis.FormData;
-  globalThis.FormData=class extends Map {constructor(){super(Object.entries(values));}};
-  try{await dialog.form.onsubmit({preventDefault(){}});}finally{globalThis.FormData=RealFormData;}
- };
- await import('../app.js?smoke=speech081');await delay(30);
- await click('navigate',{page:'settings'});
- assert.match(mock.shell.innerHTML,/Maximum cached sentences/);
+ await import('../app.js?smoke=sharedspeech');await delay(30);await click('navigate',{page:'settings'});
+ assert.match(mock.shell.innerHTML,/Shared Azure credentials/);assert.match(mock.shell.innerHTML,/Change global PIN/);
  const input=value=>({value,checkValidity:()=>true});
- for(const [key,value] of Object.entries({speechVoice:'',readerCpm:'360',speechPitch:'12',speechPreload:'2',speechCacheLimit:'19',paragraphDelay:'110','speech-region':'westus','speech-key':'test-key'}))nodes['#'+key]=input(value);
- nodes['#speech-key-area']={};nodes['#speech-cache-count']={};
- const pending=click('save-speech');await submit({pin:'1234',repeat:'1234'});await pending;
- const saved=await loadState();
- assert.equal(saved.settings.speechCacheLimit,19);assert.equal(saved.settings.azureRegion,'westus');assert.ok(!saved.deviceKey);
- assert.equal((await unlockSpeech(saved.speechVault,'1234')).key,'test-key');
- assert.ok(!JSON.stringify(makeBackup(saved)).includes('test-key'));
- assert.match(nodes['#speech-key-area'].innerHTML,/value="test-key"/);
- nodes['#speech-key'].value='edited-key';await click('save-speech');
- const rotated=click('speech-change-pin');await submit({pin:'2345',repeat:'2345'});await rotated;
- const next=await loadState();assert.equal((await unlockSpeech(next.speechVault,'2345')).key,'edited-key');
- await assert.rejects(unlockSpeech(next.speechVault,'1234'),/PIN/);
- // Verify the live, unsaved voice, region, key, pitch and rate reach synthesis.
- let request;
- window.AudioContext=class {state='running';close(){return Promise.resolve();}};
- window.cancelAnimationFrame=()=>{};
+ for(const [key,value] of Object.entries({speechVoice:'',readerCpm:'360',speechPitch:'12',speechPreload:'2',speechCacheLimit:'19',paragraphDelay:'110'}))nodes['#'+key]=input(value);
+ nodes['#speech-cache-count']={};await click('save-speech');const saved=await loadState();
+ assert.equal(saved.settings.speechCacheLimit,19);assert.ok(!saved.speechVault);assert.ok(!JSON.stringify(makeBackup(saved)).includes('test-key'));
+ let request;window.AudioContext=class {state='running';close(){return Promise.resolve();}};window.cancelAnimationFrame=()=>{};
  window.fetch=async(url,options)=>{request={url,...options};return new Response('',{status:403});};
- nodes['#speechVoice'].value='zh-CN-YunyangNeural';nodes['#readerCpm'].value='480';
- nodes['#speech-region'].value='eastasia';nodes['#speech-key'].value='test-preview';
- await click('speech-test');
- assert.match(request.url,/eastasia\.tts/);assert.match(request.body,/YunyangNeural/);
- assert.match(request.body,/rate="100%" pitch="12%"/);assert.equal(request.headers['Ocp-Apim-Subscription-Key'],'test-preview');
+ nodes['#speechVoice'].value='zh-CN-YunyangNeural';nodes['#readerCpm'].value='480';await click('speech-test');
+ assert.match(request.url,/westus\.tts/);assert.match(request.body,/YunyangNeural/);assert.match(request.body,/rate="100%" pitch="12%"/);assert.equal(request.headers['Ocp-Apim-Subscription-Key'],'test-key');
  assert.equal((await loadState()).settings.readerCpm,360);
- const choose=async voice=>{
-  nodes['#speechVoice'].value=voice;
-  await mock.listeners.change({target:{id:'speechVoice',value:voice}});
- };
- nodes['#speech-key'].value='edited-key';nodes['#readerCpm'].value='360';
- await choose('zh-CN-YunxiNeural');assert.equal(Number(nodes['#readerCpm'].value),120);
- nodes['#readerCpm'].value='180';nodes['#speechPitch'].value='-7';await click('save-speech');
- await choose('');assert.equal(Number(nodes['#readerCpm'].value),360);assert.equal(Number(nodes['#speechPitch'].value),12);
- const {parseBackup}=await import('../storage.js');
- const profiles=parseBackup(makeBackup(await loadState())).settings.voiceProfiles;
- assert.deepEqual(profiles['zh-CN-YunxiNeural'],{readerCpm:180,speechPitch:-7});
- assert.deepEqual(profiles[''],{readerCpm:360,speechPitch:12});
- // Reload the app against the same IndexedDB. The encrypted envelope survives but access locks.
- await import('../app.js?smoke=speech081reload');await delay(30);
- await click('navigate',{page:'settings'});assert.match(mock.shell.innerHTML,/Unlock saved key/);
- const unlocking=click('speech-unlock');await submit({pin:'9999'});
- assert.match(dialogs.at(-1).alert.textContent,/PIN/);await submit({pin:'2345'});await unlocking;
- assert.match(nodes['#speech-key-area'].innerHTML,/value="edited-key"/);
- const reset=click('speech-reset');await submit({pin:'3456',repeat:'3456',confirmation:'confirm'});await reset;
- assert.equal((await unlockSpeech((await loadState()).speechVault,'3456')).key,'');
+ const choose=async voice=>{nodes['#speechVoice'].value=voice;await mock.listeners.change({target:{id:'speechVoice',value:voice}});};
+ nodes['#readerCpm'].value='360';await choose('zh-CN-YunxiNeural');assert.equal(Number(nodes['#readerCpm'].value),120);
+ nodes['#readerCpm'].value='180';nodes['#speechPitch'].value='-7';await click('save-speech');await choose('');assert.equal(Number(nodes['#readerCpm'].value),360);
+ const {parseBackup}=await import('../storage.js');const profiles=parseBackup(makeBackup(await loadState())).settings.voiceProfiles;
+ assert.deepEqual(profiles['zh-CN-YunxiNeural'],{readerCpm:180,speechPitch:-7});assert.deepEqual(profiles[''],{readerCpm:360,speechPitch:12});
+ await import('../app.js?smoke=sharedspeechreload');await delay(30);await click('navigate',{page:'settings'});await click('speech-unlock');assert.match(mock.toast.textContent,/unlocked/);assert.equal((await openVault('1234',vault))['azure.speech.key'],'test-key');
 });
 
 test('listening settings open on speed and return to the same exercise',async()=>{

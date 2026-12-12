@@ -14,7 +14,8 @@ import {prepareCiyanProfile,startCiyanSync,changedCiyanData,disconnectCiyanSync,
 import {backupIndicator} from './backup-indicator.js';
 import {voiceTuning,createNarrator,mandarinVoices,voiceDescription} from './reader-speech.js';
 import {createCloudNarrator,cloudVoices,speechCacheCount,setSpeechCacheLimit,clearSpeechCache} from './reader-cloud-speech.js';
-import {sealSpeechKey,unlockSpeech} from './speech-vault.js';
+import {unlockSpeech} from './speech-vault.js';
+import {getAzure,setAzure,configureAzure,changeGlobalPin,removeAzure,askSecret} from './shared/google-drive/src/secret-vault.js';
 import {createReader} from './reader-ui.js';
 import {clearDictionary,reloadCards} from './collection-reset.js';
 import {APP_VERSION} from './backup-versions.js';
@@ -554,10 +555,7 @@ let clipPlayer=null,localPlayer=null,speechTicket=0,lastListening='';
 function stopStudyAudio(){
  speechTicket++;clipPlayer?.cancel();localPlayer?.cancel();
 }
-let speechSession=null,unlockRequest=null;
-function unlocked(){return speechSession&&speechSession.envelope===state.speechVault?.data?speechSession:null;}
-const fieldPin=(name,label,pinOnly=false)=>`<label>${label}<input type="password" name="${name}" ${pinOnly?'inputmode="numeric" pattern="[0-9]{4}" maxlength="4"':'maxlength="256"'} required autocomplete="off" autocapitalize="none" spellcheck="false"></label>`;
-const newPinFields=()=>'<p>A long, unique passphrase (12–256 characters) is recommended for portable backups. A four-digit PIN is convenience protection only and can be guessed offline. Changing it does not re-encrypt older backups.</p>'+fieldPin('pin','New passphrase or four-digit PIN')+fieldPin('repeat','Confirm new credential');
+
 const confirmationField='<label>Type <strong>confirm</strong> to confirm<input name="confirmation" required autocomplete="off" spellcheck="false"></label>';
 // Use a native dialog above the caller so dismissing it preserves the current card or form.
 function askDialog(title,fields,submit,accept,{danger=false,reset=false,offerChange=false}={}){
@@ -568,14 +566,14 @@ function askDialog(title,fields,submit,accept,{danger=false,reset=false,offerCha
   dialog.innerHTML=`<form class="stack"><h2>${esc(title)}</h2>${fields}<div role="alert" class="dialog-error"></div>
    <button type="submit" class="btn ${danger?'btn-danger':'btn-primary'}">${esc(submit)}</button>
    ${offerChange?'<button type="submit" name="rotate" class="btn btn-secondary">Unlock and change protection</button>':''}
-   ${reset?'<button type="button" class="btn btn-danger" name="resetSecrets">Reset secrets</button>':''}
+
    <button type="button" class="btn btn-secondary" name="dismiss">Cancel</button></form>`;
   const form=dialog.querySelector('form');
   let busy=false;
   function finish(value){dialog.close();dialog.remove();resolve(value);}
   form.elements.dismiss.onclick=()=>{if(!busy)finish(null);};
   dialog.oncancel=e=>{e.preventDefault();if(!busy)finish(null);};
-  if(reset)form.elements.resetSecrets.onclick=async()=>{if(!busy&&await resetSecrets())finish(null);};
+
   form.onsubmit=async e=>{
    e.preventDefault();if(busy)return;busy=true;
    try{
@@ -589,54 +587,21 @@ function askDialog(title,fields,submit,accept,{danger=false,reset=false,offerCha
   document.body.append(dialog);dialog.showModal();
  });
 }
-async function storeEnvelope(pin,key,settings={}){
- const {speechVault}=await sealSpeechKey(pin,key);
- if(!await change(d=>{d.speechVault=speechVault;delete d.deviceKey;Object.assign(d.settings,settings);},false))throw Error('Could not save credentials. Try again.');
- speechSession={pin,key,envelope:speechVault.data};clearSpeechCache();refreshSecret();
-}
-function resetSecrets(){
- return askDialog('Reset secrets','<p>Erase the saved speech key and replace its protection.</p>'+confirmationField+newPinFields(),'Reset secrets',async data=>{
-  await storeEnvelope(data.get('pin'),'');return true;
- },{danger:true});
-}
-function changePin(session){
- return askDialog('Change credential protection',newPinFields(),'Change protection',async data=>{
-  await storeEnvelope(data.get('pin'),session.key);return true;
- });
-}
-async function requireUnlock(offerChange=true){
- if(unlocked())return unlocked();
- if(!state.speechVault)throw Error('Enter an Azure key in Speech settings.');
- if(!unlockRequest){
-  const vault=state.speechVault;
-  unlockRequest=askDialog('Unlock saved secrets',fieldPin('pin',vault.version===1?'Four-digit PIN':'Passphrase',vault.version===1),'Unlock',async (data,command)=>{
-   const pin=data.get('pin'),opened=await unlockSpeech(vault,pin);
-   if(vault.data!==state.speechVault?.data)throw Error('Saved credentials changed. Reopen this prompt.');
-   if(opened.region&&!state.settings.azureRegion){
-    if(!await change(d=>{d.settings.azureRegion=opened.region;},false))throw Error('Could not save the Azure region.');
-    const region=$('#speech-region');if(region&&!region.value)region.value=opened.region;
-   }
-   speechSession={pin,key:opened.key,envelope:vault.data};refreshSecret();
-   if(command==='rotate')await changePin(speechSession);
-   return speechSession;
-  },{reset:true,offerChange}).finally(()=>{unlockRequest=null;});
- }
- const session=await unlockRequest;
- if(!session)throw new DOMException('Unlock canceled.','AbortError');
- return session;
+async function migrateSpeech(){
+ const vault=state.speechVault;if(!vault)throw Error('No legacy Azure key in this profile.');
+ if(await getAzure())throw Error('Global Azure credentials already exist; no legacy key was overwritten.');
+ const data=await askSecret('Unlock the old Cíyán credential for migration',[{name:'pin',label:vault.version===1?'Old four-digit PIN':'Old passphrase',password:true,pin:vault.version===1}]);
+ if(!data)throw new DOMException('Canceled','AbortError');
+ const opened=await unlockSpeech(vault,data.pin),region=opened.region||state.settings.azureRegion;
+ await setAzure({key:opened.key,region},{onlyIfMissing:true});
+ if(!await change(d=>{if(d.speechVault?.data!==vault.data)throw Error('Legacy credential changed.');delete d.speechVault;delete d.deviceKey;},false))throw Error('Global key saved, but legacy local cleanup failed.');
+ clearSpeechCache();refreshSecret();toast('Azure credentials migrated to the global Drive vault.');
 }
 async function credentials(){
- const {key}=await requireUnlock(),region=state.settings.azureRegion;
- if(!key||!region)throw Error('Enter the Azure region and key in Speech settings.');
- return {region,key};
+ const saved=await getAzure();if(saved)return saved;
+ throw Error(state.speechVault?'Migrate the old profile key or configure shared Azure credentials in Speech settings.':'Configure the shared Azure Speech credentials in Speech settings.');
 }
-async function previewCredentials(settings){
- const session=state.speechVault?await requireUnlock():null;
- const key=$('#speech-key')?.value.trim()??session?.key;
- const region=$('#speech-region')?.value.trim().toLowerCase()??settings.azureRegion;
- if(!region||!key)throw Error('Enter an Azure region and key to test this voice.');
- return {region,key};
-}
+async function previewCredentials(){return credentials();}
 function speechButton(text,label='Listen'){
  return `<button class="btn btn-secondary" data-action="say-text" data-text="${esc(text)}">${esc(label)}</button>`;
 }
@@ -675,23 +640,15 @@ function speechSettings(){
  const numeric=(name,label,min,max)=>`<label class="settings-row">${label}<input type="number" required id="${name}" min="${min}" max="${max}" value="${s[name]}"></label>`;
  return `<div class="stack"><label>Mandarin voice<select id="speechVoice">${list.map(([id,label])=>`<option value="${esc(id)}" ${s.speechVoice===id?'selected':''}>${esc(label)}</option>`).join('')}</select></label>
  ${numeric('readerCpm','Characters per minute',10,1200)}${numeric('speechPitch','Pitch adjustment (%)',-50,50)}${numeric('speechPreload','Azure sentences ahead',0,12)}${numeric('speechCacheLimit','Maximum cached sentences',0,64)}${numeric('paragraphDelay','Paragraph pause (ms)',0,5000)}
- <details><summary>Azure credentials</summary><div class="stack"><label>Azure region<input id="speech-region" autocapitalize="none" autocomplete="off" placeholder="eastasia" value="${esc(s.azureRegion)}"></label>
- <div id="speech-key-area">${secretControls()}</div>${state.speechVault?`<p class="subtle">Protection: ${state.speechVault.version===2?'Passphrase':'Four-digit PIN (convenience only)'}</p><button class="btn btn-secondary" data-action="speech-change-pin">Change credential protection</button>`:''}</div></details>
+ <details><summary>Shared Azure credentials</summary><div class="stack" id="speech-key-area">${secretControls()}</div></details>
  <button class="btn btn-primary" data-action="save-speech">Save speech settings</button>
  <button class="btn btn-secondary" data-action="speech-test">Test current voice</button>
  <p id="speech-cache-count">${speechCacheCount()} sentences cached</p><button class="btn btn-secondary" data-action="clear-speech">Clear audio cache</button></div>`;
 }
-function secretControls(){
- if(state.speechVault&&!unlocked())return '<button class="btn btn-secondary" data-action="speech-unlock">Unlock saved key</button>';
- return `<label>Azure Speech key<input type="password" id="speech-key" autocomplete="off" value="${esc(unlocked()?.key||'')}"></label><button class="text-link" data-action="speech-show-key" aria-pressed="false">Show key</button>`;
-}
-function refreshSecret(){
- const area=$('#speech-key-area');if(area)area.innerHTML=secretControls();
- for(const button of document.querySelectorAll('[data-action="speech-reset"],[data-action="speech-change-pin"]'))button.disabled=!state.speechVault;
-}
+function secretControls(){return `<p class="subtle">One Google Drive vault and four-digit PIN for all apps. Voice and speed remain local settings.</p><button class="btn btn-secondary" data-action="speech-configure">Configure shared Azure key and region</button><button class="btn btn-secondary" data-action="speech-unlock">Unlock shared secrets</button><button class="btn btn-secondary" data-action="speech-change-pin">Change global PIN</button><button class="btn btn-secondary" data-action="speech-reset">Remove shared Azure credentials</button>${state.speechVault?'<button class="btn btn-secondary" data-action="speech-migrate">Migrate old profile key</button>':''}`;}
+function refreshSecret(){const area=$('#speech-key-area');if(area)area.innerHTML=secretControls();}
 function speechDraft(){
- const settings={speechVoice:$('#speechVoice').value,azureRegion:$('#speech-region').value.trim().toLowerCase()};
- if(settings.azureRegion&&!/^[a-z0-9]{1,64}$/.test(settings.azureRegion))throw Error('Enter a valid Azure region.');
+ const settings={speechVoice:$('#speechVoice').value};
  for(const field of ['readerCpm','speechPitch','speechPreload','speechCacheLimit','paragraphDelay']){
   const input=$('#'+field);
   if(!input.checkValidity())throw Error('Check '+input.parentElement.textContent.trim()+'.');
@@ -700,34 +657,18 @@ function speechDraft(){
  settings.voiceProfiles={...draftTunings,[settings.speechVoice]:{readerCpm:settings.readerCpm,speechPitch:settings.speechPitch}};
  return settings;
 }
-function keyEdited(){
- const input=$('#speech-key');return input&&input.value.trim()!==(unlocked()?.key||'');
-}
-async function saveSpeechDraft(){
- const settings=speechDraft();
- if(keyEdited()){
-  const key=$('#speech-key').value.trim();
-  if(!key)throw Error('Use Reset secrets to erase the saved key.');
-  if(state.speechVault){const session=await requireUnlock();await storeEnvelope(session.pin,key,settings);}
-  else if(!await askDialog('Protect Azure credentials',newPinFields(),'Save',async data=>{await storeEnvelope(data.get('pin'),key,settings);return true;}))return false;
- }else if(!await change(d=>Object.assign(d.settings,settings),false))return false;
- setSpeechCacheLimit(settings.speechCacheLimit);return true;
-}
+async function saveSpeechDraft(){const settings=speechDraft();if(!await change(d=>Object.assign(d.settings,settings),false))return false;setSpeechCacheLimit(settings.speechCacheLimit);return true;}
 async function speechAction(action,el){
  try{
   if(action==='say-text')await sayText(el.dataset.text);
   if(action==='speech-test')await sayText('今天我们一起学习中文。',speechDraft(),true);
-  if(action==='speech-show-key'){
-   const input=$('#speech-key'),show=input.type==='password';
-   input.type=show?'text':'password';el.textContent=show?'Hide key':'Show key';el.setAttribute('aria-pressed',String(show));
-  }
   if(action==='clear-speech')clearSpeechCache();
   if(action==='save-speech'&&await saveSpeechDraft())toast('Speech settings saved.');
-  if(action==='speech-unlock')await requireUnlock();
-  if(action==='speech-reset')await resetSecrets();
-  if(action==='speech-change-pin'){
-   await changePin(await requireUnlock(false));
-  }
+  if(action==='speech-configure'){await configureAzure();clearSpeechCache();toast('Shared Azure credentials saved.');}
+  if(action==='speech-migrate')await migrateSpeech();
+  if(action==='speech-unlock'){await credentials();toast('Shared Azure credentials unlocked.');}
+  if(action==='speech-reset'&&confirm('Remove Azure credentials for ALL apps?')){await removeAzure();clearSpeechCache();toast('Shared Azure credentials removed.');}
+  if(action==='speech-change-pin'){await changeGlobalPin();toast('Global PIN changed.');}
   const count=$('#speech-cache-count');if(count)count.textContent=speechCacheCount()+' sentences cached';
  }catch(error){if(error.name!=='AbortError')toast(error.message);}
 }
@@ -750,8 +691,8 @@ ${group('Appearance',`<label class="settings-row">Theme<select data-setting="the
    `)}${group('Master collection',`<div class="panel stack"><p>All ${MASTER.cards.length} bundled words and ${MASTER.grammar.length} sentences are provided by default. Your imported and edited entries persist across restarts.</p><p class="subtle">New bundled content is merged on the first launch after an app update, without overwriting your own entries. Keep exporting full progress backups regularly; browser storage is not a permanent independent backup.</p></div>
    `)}${group('Reset & recovery',`<div class="panel stack"><p class="lead" style="font-size:13px">Each reset requires typing <strong>confirm</strong>. Cloud profiles are preserved: a reset creates a separate local copy instead of changing cloud history.</p>
      <button class="btn btn-danger" data-action="profile-reset" data-reset="records">Reset records</button>
-     <button class="btn btn-danger" data-action="profile-reset" data-reset="secrets">Reset secrets</button>
-     <button class="btn btn-danger" data-action="profile-reset" data-reset="settings">Reset settings (including secrets)</button>
+     <button class="btn btn-danger" data-action="profile-reset" data-reset="secrets">Remove legacy profile key</button>
+     <button class="btn btn-danger" data-action="profile-reset" data-reset="settings">Reset settings and legacy key</button>
      <button class="btn btn-danger" data-action="profile-reset" data-reset="master">Reset dictionary to master</button>
      <button class="btn btn-danger" data-action="profile-reset" data-reset="clear">Clear dictionary completely</button>
      <button class="btn btn-danger" data-action="profile-reset" data-reset="all">Reset all (new local profile)</button></div>`)}
@@ -994,7 +935,6 @@ async function backupFile(portable=false){const {json}=prepareVerifiedBackup(sta
    return new File([text],`ciyan-${fileName}-v${APP_VERSION}-${new Date().toISOString().replace(/[:.]/g,'-')}.json`,{type:'application/json'});}
 async function exportBackup(mode){
   try{
-    if(keyEdited()&&!await saveSpeechDraft())return;
     const file=await backupFile(mode==='portable'),revision=state.revision;
     await shareFile(file,{title:'Cíyán complete backup'});
     pendingBackupRevision=revision;
@@ -1038,7 +978,7 @@ function backupSuggestedName(content,fileName){
 async function loadLocalBackup(content,fileName){
  const parsed=parseBackup(content),suggested=backupSuggestedName(content,fileName);
  const choice=await askDialog('Load local profile',`<p><strong>${parsed.cards.length}</strong> vocabulary cards · <strong>${parsed.grammar.length}</strong> grammar entries · <strong>${Object.keys(parsed.schedules||{}).length}</strong> scheduled words.</p>
-  <p>Creates a separate local profile. No settings or secrets are inherited from the current profile.</p>
+  <p>Creates a separate local profile. No local settings are inherited. Global Drive secrets remain available.</p>
   <label>Profile name<input name="profileName" maxlength="64" required value="${esc(suggested)}"></label>
   <label>Dictionary content<select name="dictionaryPolicy"><option value="keep">Include missing entries from current dictionary</option><option value="master">Reset to bundled master</option><option value="strict">Only the uploaded backup</option></select></label>${confirmationField}`,
   'Create local profile',data=>({name:String(data.get('profileName')||'').trim(),policy:data.get('dictionaryPolicy')}));
@@ -1051,7 +991,7 @@ async function loadLocalBackup(content,fileName){
 }
 async function startFresh(alwaysConfirm=false){
  const needsConfirm=alwaysConfirm||!currentProfile().remote||backupNeeded();
- const choice=await askDialog('Start a new local profile',`<p>The new profile starts with the master dictionary, default settings, no learning records, and no secrets. The current profile will remain intact.</p>
+ const choice=await askDialog('Start a new local profile',`<p>The new profile starts with the master dictionary, default settings, no learning records. Shared Drive secrets remain account-wide. The current profile will remain intact.</p>
   <label>New profile name<input name="profileName" maxlength="64" value="Default" required></label>
   ${needsConfirm?confirmationField:''}`,
   'Create fresh local profile',data=>String(data.get('profileName')||'').trim(),{danger:needsConfirm});
@@ -1061,13 +1001,13 @@ async function startFresh(alwaysConfirm=false){
 }
 async function applyProfileReset(kind){
  if(kind==='all')return startFresh(true);
- const desc={records:'Remove learning records and schedules',secrets:'Erase encrypted credentials',settings:'Reset settings and erase encrypted credentials',master:'Restore bundled master dictionary',clear:'Empty all active vocabulary and grammar'}[kind];
+ const desc={records:'Remove learning records and schedules',secrets:'Erase legacy profile credentials (shared Drive vault unchanged)',settings:'Reset local settings and legacy credentials (shared Drive vault unchanged)',master:'Restore bundled master dictionary',clear:'Empty all active vocabulary and grammar'}[kind];
  if(!desc)return;
  if(!await confirmRemoval(desc,`Type confirm to ${desc.toLowerCase()}. ${currentProfile().remote?'The cloud original will be preserved and a separate local profile will be created.':'Your current local profile will be changed.'}`))return;
  try{
   if(!currentProfile().remote){
    const done=await change(d=>resetProfileState(d,kind,MASTER),true,kind==='master'||kind==='clear');
-   if(done){if(kind==='secrets'||kind==='settings')speechSession=null;clearSpeechCache();reader.reset();invalidateTagOdds();toast('Reset saved locally.');}
+   if(done){clearSpeechCache();reader.reset();invalidateTagOdds();toast('Reset saved locally.');}
    return;
   }
   if(!await reader.flush())throw Error('Reader progress is not saved');
@@ -1088,7 +1028,7 @@ async function restoreBackup(content){if(saving)return;const parsed=parseBackup(
   if(!await confirmRemoval('Restore full backup',`Restore records and settings from this backup? ${parsed.explicitDictionary?'Its saved dictionary will replace this device’s collection.':'Existing and current master vocabulary/grammar entries will be retained.'} Current learning history will be replaced. It contains ${parsed.cards.length} words, ${parsed.grammar.length} sentences, ${parsed.history.length} word reviews. Export your current progress first if needed.`))return;
   try{
    if(!parsed.speechVault&&state.speechVault){parsed.speechVault=state.speechVault;parsed.settings.azureRegion ||= state.settings.azureRegion;}
-   ensureStudy(parsed);if(!parsed.explicitDictionary){mergeRestoredContent(parsed,state,MASTER);reconcileBundledMaster(parsed,MASTER);reconcileBundledEditorial(parsed,MASTER);}syncBundledClassification(parsed,MASTER);upgradeTskDefaults(parsed.settings);ensureStudy(parsed);parsed.bundledMasterVersion=APP_VERSION;const fontChoice=normalizeFontSettings(parsed.settings);const restoredFontCheck=await verifyFontSelection(fontChoice);if(!restoredFontCheck.ok)Object.assign(parsed.settings,cloneFont(lastAcceptedFont));else Object.assign(parsed.settings,fontChoice);delete parsed.settings.fontDifficulty;delete parsed.settings.fontChoice;parsed.revision=state.revision+1;parsed.backedUpRevision=Math.min(Number(parsed.backedUpRevision)||0,parsed.revision-1);parsed.lastBackupAt=null;await saveState(parsed,state.revision);state=parsed;if(!unlocked())speechSession=null;clearSpeechCache();stopStudyAudio();setListeningAuto(false);reader.reset();invalidateTagOdds();page='study';revealed=false;grammarFeedback=null;lastFinished=null;closeModal();render();if(!restoredFontCheck.ok)fontUnavailableDialog(fontChoice,restoredFontCheck);else lastAcceptedFont=cloneFont(parsed.settings);pendingFont=cloneFont(lastAcceptedFont);toast(parsed.speechVault&&!unlocked()?'Progress restored. Unlock Azure credentials in Speech settings.':'Full backup restored.');}
+   ensureStudy(parsed);if(!parsed.explicitDictionary){mergeRestoredContent(parsed,state,MASTER);reconcileBundledMaster(parsed,MASTER);reconcileBundledEditorial(parsed,MASTER);}syncBundledClassification(parsed,MASTER);upgradeTskDefaults(parsed.settings);ensureStudy(parsed);parsed.bundledMasterVersion=APP_VERSION;const fontChoice=normalizeFontSettings(parsed.settings);const restoredFontCheck=await verifyFontSelection(fontChoice);if(!restoredFontCheck.ok)Object.assign(parsed.settings,cloneFont(lastAcceptedFont));else Object.assign(parsed.settings,fontChoice);delete parsed.settings.fontDifficulty;delete parsed.settings.fontChoice;parsed.revision=state.revision+1;parsed.backedUpRevision=Math.min(Number(parsed.backedUpRevision)||0,parsed.revision-1);parsed.lastBackupAt=null;await saveState(parsed,state.revision);state=parsed;clearSpeechCache();stopStudyAudio();setListeningAuto(false);reader.reset();invalidateTagOdds();page='study';revealed=false;grammarFeedback=null;lastFinished=null;closeModal();render();if(!restoredFontCheck.ok)fontUnavailableDialog(fontChoice,restoredFontCheck);else lastAcceptedFont=cloneFont(parsed.settings);pendingFont=cloneFont(lastAcceptedFont);toast(parsed.speechVault?'Progress restored. Unlock Azure credentials in Speech settings.':'Full backup restored.');}
   catch(e){toast(`Restore failed: ${e.message}`);}
 }
 async function importDeck(content){
